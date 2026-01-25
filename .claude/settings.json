@@ -1,0 +1,19 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(wc:*)",
+      "Bash(sort:*)",
+      "Bash(./bin/tippecanoe-decode:*)",
+      "Bash(done)",
+      "Bash(git commit:*)",
+      "Bash(python3:*)",
+      "Bash(wc:*)",
+      "Bash(grep:*)",
+      "Bash(uniq:*)",
+      "Bash(go:*)",
+      "Bash(timeout:*)",
+      "Bash(tee:*)",
+      "Bash(go test -v -run TestGolden 2>&1 | grep -E '^\s+--- (PASS|FAIL|SKIP)' | awk '{print $2}' | sort | uniq -c)"
+    ]
+  }
+}
