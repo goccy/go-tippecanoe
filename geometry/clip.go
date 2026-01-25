@@ -233,13 +233,33 @@ func RemoveNoop(geom DrawVec, geomType int, shift int) DrawVec {
 }
 
 // ToTileScale converts world coordinates to tile-local coordinates.
+// Uses rounding instead of truncation to match tippecanoe's output.
 func ToTileScale(geom DrawVec, z, detail int) DrawVec {
 	out := make(DrawVec, len(geom))
+	shift := 32 - z - detail
+
+	// Handle edge case where shift is 0 or negative
+	if shift <= 0 {
+		// No shift needed (or left shift for negative)
+		leftShift := -shift
+		for i, d := range geom {
+			out[i] = Draw{
+				X:         d.X << leftShift,
+				Y:         d.Y << leftShift,
+				Op:        d.Op,
+				Necessary: d.Necessary,
+			}
+		}
+		return out
+	}
+
+	half := int64(1) << (shift - 1) // For rounding: add 0.5 * divisor
 
 	for i, d := range geom {
+		// Round by adding half before shifting (equivalent to round(x / 2^shift))
 		out[i] = Draw{
-			X:         d.X >> (32 - z - detail),
-			Y:         d.Y >> (32 - z - detail),
+			X:         (d.X + half) >> shift,
+			Y:         (d.Y + half) >> shift,
 			Op:        d.Op,
 			Necessary: d.Necessary,
 		}
@@ -405,6 +425,8 @@ func ClipPolygon(geom DrawVec, minX, minY, maxX, maxY int64) DrawVec {
 						out = append(out, NewDraw(OpLineTo, x, y))
 					}
 				}
+				// Add ClosePath at the end of the ring
+				out = append(out, NewDraw(OpClosePath, 0, 0))
 			}
 
 			i = j - 1

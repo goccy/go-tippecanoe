@@ -1,11 +1,14 @@
 package geojson
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 
 	"github.com/goccy/go-tippecanoe/geometry"
 )
@@ -84,13 +87,57 @@ func (p *Parser) ParseFile(path string) ([]ParsedFeature, error) {
 
 // Parse parses GeoJSON from a reader.
 func (p *Parser) Parse(r io.Reader) ([]ParsedFeature, error) {
-	var gj GeoJSON
-	decoder := json.NewDecoder(r)
-
-	if err := decoder.Decode(&gj); err != nil {
-		return nil, fmt.Errorf("failed to parse GeoJSON: %w", err)
+	// Read all data first
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read data: %w", err)
 	}
 
+	// Remove UTF-8 BOM if present
+	data = removeBOM(data)
+
+	// Fix trailing commas in arrays (invalid JSON but tippecanoe handles it)
+	data = fixTrailingCommas(data)
+
+	// Try to parse as regular JSON first
+	features, err := p.parseJSONData(data)
+	if err == nil {
+		return features, nil
+	}
+
+	// If that fails, try newline-delimited JSON (ndjson)
+	return p.parseNDJSON(data)
+}
+
+// removeBOM removes UTF-8 BOM (Byte Order Mark) from the beginning of data
+func removeBOM(data []byte) []byte {
+	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		return data[3:]
+	}
+	return data
+}
+
+// fixTrailingCommas removes trailing commas before ] and } which are invalid JSON
+func fixTrailingCommas(data []byte) []byte {
+	// Match comma followed by optional whitespace and then ] or }
+	re := regexp.MustCompile(`,\s*(\]|\})`)
+	return re.ReplaceAll(data, []byte("$1"))
+}
+
+// parseJSONData parses JSON data as GeoJSON
+func (p *Parser) parseJSONData(data []byte) ([]ParsedFeature, error) {
+	var gj GeoJSON
+	if err := json.Unmarshal(data, &gj); err != nil {
+		// If unmarshal fails, the data might be an array at the top level
+		// Try to parse it as a generic JSON value and search for GeoJSON
+		return p.findGeoJSONInRawData(data)
+	}
+
+	return p.parseGeoJSON(&gj, data)
+}
+
+// parseGeoJSON parses a GeoJSON structure
+func (p *Parser) parseGeoJSON(gj *GeoJSON, rawData []byte) ([]ParsedFeature, error) {
 	var features []ParsedFeature
 
 	switch gj.Type {
@@ -138,11 +185,114 @@ func (p *Parser) Parse(r io.Reader) ([]ParsedFeature, error) {
 		}
 		features = append(features, parsed...)
 
+	case "":
+		// No type - try to find GeoJSON recursively in the raw data
+		found, err := p.findGeoJSONInRawData(rawData)
+		if err != nil {
+			return nil, err
+		}
+		if len(found) > 0 {
+			return found, nil
+		}
+		return nil, fmt.Errorf("no GeoJSON found in data")
+
 	default:
 		return nil, fmt.Errorf("unknown GeoJSON type: %s", gj.Type)
 	}
 
 	return features, nil
+}
+
+// parseNDJSON parses newline-delimited JSON
+func (p *Parser) parseNDJSON(data []byte) ([]ParsedFeature, error) {
+	var allFeatures []ParsedFeature
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+
+	// Set a large buffer for long lines
+	buf := make([]byte, 0, 64*1024)
+	scanner.Buffer(buf, 10*1024*1024)
+
+	lineNum := 0
+	for scanner.Scan() {
+		lineNum++
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+
+		// Remove trailing comma (some NDJSON files have trailing commas)
+		line = bytes.TrimSuffix(line, []byte(","))
+
+		// Try to parse each line as GeoJSON
+		features, err := p.parseJSONData(line)
+		if err != nil {
+			// Skip lines that aren't valid GeoJSON (like metadata lines)
+			continue
+		}
+		allFeatures = append(allFeatures, features...)
+	}
+
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("error reading ndjson: %w", err)
+	}
+
+	if len(allFeatures) == 0 {
+		return nil, fmt.Errorf("no features found in ndjson")
+	}
+
+	return allFeatures, nil
+}
+
+// findGeoJSONInRawData recursively searches for GeoJSON in arbitrary JSON structures
+func (p *Parser) findGeoJSONInRawData(data []byte) ([]ParsedFeature, error) {
+	var raw any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+
+	return p.findGeoJSONInValue(raw)
+}
+
+// findGeoJSONInValue recursively searches for GeoJSON in a parsed JSON value
+func (p *Parser) findGeoJSONInValue(v any) ([]ParsedFeature, error) {
+	switch val := v.(type) {
+	case map[string]any:
+		// Check if this is a GeoJSON object
+		if typeVal, ok := val["type"].(string); ok {
+			switch typeVal {
+			case "Feature", "FeatureCollection", "Point", "MultiPoint",
+				"LineString", "MultiLineString", "Polygon", "MultiPolygon", "GeometryCollection":
+				// Re-marshal and parse as GeoJSON
+				data, err := json.Marshal(val)
+				if err != nil {
+					return nil, err
+				}
+				return p.parseJSONData(data)
+			}
+		}
+
+		// Search in all values
+		var features []ParsedFeature
+		for _, value := range val {
+			found, err := p.findGeoJSONInValue(value)
+			if err == nil {
+				features = append(features, found...)
+			}
+		}
+		return features, nil
+
+	case []any:
+		var features []ParsedFeature
+		for _, item := range val {
+			found, err := p.findGeoJSONInValue(item)
+			if err == nil {
+				features = append(features, found...)
+			}
+		}
+		return features, nil
+	}
+
+	return nil, nil
 }
 
 func (p *Parser) parseFeature(f *Feature) ([]ParsedFeature, error) {

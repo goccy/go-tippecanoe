@@ -16,23 +16,24 @@ type Writer struct {
 
 // Metadata holds the metadata for an MBTiles file.
 type Metadata struct {
-	Name        string
-	Description string
-	Version     int
-	Type        string
-	Format      string
-	MinZoom     int
-	MaxZoom     int
-	MinLon      float64
-	MinLat      float64
-	MaxLon      float64
-	MaxLat      float64
-	CenterLon   float64
-	CenterLat   float64
-	CenterZoom  int
-	Attribution string
-	Generator   string
-	JSON        string
+	Name                       string
+	Description                string
+	Version                    int
+	Type                       string
+	Format                     string
+	MinZoom                    int
+	MaxZoom                    int
+	MinLon                     float64
+	MinLat                     float64
+	MaxLon                     float64
+	MaxLat                     float64
+	CenterLon                  float64
+	CenterLat                  float64
+	CenterZoom                 int
+	Attribution                string
+	Generator                  string
+	JSON                       string
+	AntimeridianAdjustedBounds string
 }
 
 // Open creates a new MBTiles file and initializes the schema.
@@ -179,6 +180,9 @@ func (w *Writer) WriteMetadata(m *Metadata) error {
 	}
 	if m.JSON != "" {
 		meta["json"] = m.JSON
+	}
+	if m.AntimeridianAdjustedBounds != "" {
+		meta["antimeridian_adjusted_bounds"] = m.AntimeridianAdjustedBounds
 	}
 
 	for name, value := range meta {

@@ -203,7 +203,8 @@ func (f *Feature) ToMVTFeature(layer *mvt.Layer) mvt.Feature {
 		case ValueTypeString:
 			mvtVal = mvt.NewStringValue(val.S)
 		case ValueTypeDouble:
-			mvtVal = mvt.NewDoubleValue(val.ToDouble())
+			// Use float32 to match tippecanoe's behavior
+			mvtVal = mvt.NewFloatValue(float32(val.ToDouble()))
 		case ValueTypeBool:
 			mvtVal = mvt.NewBoolValue(val.S == "true")
 		case ValueTypeNull:

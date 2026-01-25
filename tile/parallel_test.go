@@ -62,7 +62,7 @@ func TestParallelBuilder_BuildTilesParallel(t *testing.T) {
 			jobs = append(jobs, TileJob{
 				ID:        id,
 				Features:  tileFeatures,
-				LayerName: "test",
+				LayerNames: []string{"test"},
 			})
 		}
 	}
@@ -161,7 +161,7 @@ func BenchmarkBuildTilesSequential(b *testing.B) {
 			jobs = append(jobs, TileJob{
 				ID:        id,
 				Features:  tileFeatures,
-				LayerName: "test",
+				LayerNames: []string{"test"},
 			})
 		}
 	}
@@ -171,7 +171,7 @@ func BenchmarkBuildTilesSequential(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		for _, job := range jobs {
-			_, _ = builder.BuildTile(job.ID, job.Features, job.LayerName)
+			_, _ = builder.BuildTile(job.ID, job.Features, job.LayerNames[0])
 		}
 	}
 }
@@ -192,7 +192,7 @@ func BenchmarkBuildTilesParallel(b *testing.B) {
 			jobs = append(jobs, TileJob{
 				ID:        id,
 				Features:  tileFeatures,
-				LayerName: "test",
+				LayerNames: []string{"test"},
 			})
 		}
 	}

@@ -3,6 +3,7 @@ package tile
 import (
 	"bytes"
 	"compress/gzip"
+	"sort"
 
 	"github.com/goccy/go-tippecanoe/geometry"
 	"github.com/goccy/go-tippecanoe/mvt"
@@ -43,10 +44,18 @@ func NewBuilder() *Builder {
 	}
 }
 
-// BuildTile builds a single tile from the given features.
+// BuildTile builds a single tile from the given features (single layer).
 func (b *Builder) BuildTile(id TileID, features []*serial.Feature, layerName string) ([]byte, error) {
-	layer := mvt.NewLayer(layerName)
-	layer.Extent = b.Extent
+	return b.BuildTileMultiLayer(id, features, []string{layerName})
+}
+
+// BuildTileMultiLayer builds a single tile from the given features with multiple layers.
+func (b *Builder) BuildTileMultiLayer(id TileID, features []*serial.Feature, layerNames []string) ([]byte, error) {
+	// Group features by layer
+	featuresByLayer := make(map[int64][]*serial.Feature)
+	for _, f := range features {
+		featuresByLayer[f.Layer] = append(featuresByLayer[f.Layer], f)
+	}
 
 	// Calculate tile bounds in world coordinates
 	area := int64(1) << (32 - id.Z)
@@ -58,30 +67,61 @@ func (b *Builder) BuildTile(id TileID, features []*serial.Feature, layerName str
 	// Buffer in world coordinates
 	bufferWorld := b.Buffer * area / 256
 
-	for _, f := range features {
-		// Quick bounding box check
-		check := geometry.QuickCheck(f.BBox, id.Z, b.Buffer)
-		if check == -1 {
-			// Completely outside - skip
+	// Build layers in order
+	var layers []mvt.Layer
+	for i, layerName := range layerNames {
+		layerFeatures := featuresByLayer[int64(i)]
+		if len(layerFeatures) == 0 {
 			continue
 		}
 
-		// Convert feature to tile coordinates
-		tileFeature := b.featureToTile(f, id, minX, minY, maxX, maxY, bufferWorld)
-		if tileFeature == nil {
-			continue
+		// Sort features by Hilbert index within layer for consistent spatial ordering
+		sort.Slice(layerFeatures, func(a, b int) bool {
+			return layerFeatures[a].Index < layerFeatures[b].Index
+		})
+
+		layer := mvt.NewLayer(layerName)
+		layer.Extent = b.Extent
+
+		for _, f := range layerFeatures {
+			// Quick bounding box check - need to translate bbox to tile-local coordinates first
+			localBBox := [4]int64{
+				f.BBox[0] - minX,
+				f.BBox[1] - minY,
+				f.BBox[2] - minX,
+				f.BBox[3] - minY,
+			}
+			check := geometry.QuickCheck(localBBox, id.Z, b.Buffer)
+			if check == -1 {
+				// Completely outside - skip
+				continue
+			}
+
+			// Convert feature to tile coordinates
+			tileFeature := b.featureToTile(f, id, minX, minY, maxX, maxY, bufferWorld)
+			if tileFeature == nil {
+				continue
+			}
+
+			// Convert to MVT feature and add to layer
+			mvtFeature := tileFeature.ToMVTFeature(layer)
+			if len(mvtFeature.Geometry) > 0 {
+				layer.Features = append(layer.Features, mvtFeature)
+			}
 		}
 
-		// Convert to MVT feature and add to layer
-		mvtFeature := tileFeature.ToMVTFeature(layer)
-		if len(mvtFeature.Geometry) > 0 {
-			layer.Features = append(layer.Features, mvtFeature)
+		if len(layer.Features) > 0 {
+			layers = append(layers, *layer)
 		}
+	}
+
+	if len(layers) == 0 {
+		return nil, nil
 	}
 
 	// Create tile
 	tile := &mvt.Tile{
-		Layers: []mvt.Layer{*layer},
+		Layers: layers,
 	}
 
 	// Encode to MVT
@@ -140,11 +180,24 @@ func (b *Builder) featureToTile(f *serial.Feature, id TileID, minX, minY, _, _, 
 	detail := b.LineDetail
 	geom = geometry.ToTileScale(geom, id.Z, detail)
 
-	// Remove redundant points
-	geom = geometry.RemoveNoop(geom, int(f.T), 32-id.Z-detail)
+	// Remove redundant points (shift=0 since coordinates are already in tile scale)
+	geom = geometry.RemoveNoop(geom, int(f.T), 0)
 
 	if len(geom) == 0 {
 		return nil
+	}
+
+	// Validate geometry: LineString must have at least 2 points (MoveTo + LineTo)
+	if f.T == int8(geometry.GeomTypeLine) {
+		lineToCount := 0
+		for _, d := range geom {
+			if d.Op == geometry.OpLineTo {
+				lineToCount++
+			}
+		}
+		if lineToCount == 0 {
+			return nil // Invalid LineString
+		}
 	}
 
 	// Create new feature with tile geometry
@@ -237,11 +290,22 @@ func (ts *TileSet) GetTiles() []TileID {
 func FeaturesForTile(features []*serial.Feature, id TileID, buffer int64) []*serial.Feature {
 	var result []*serial.Feature
 
+	// Calculate tile bounds in world coordinates
+	area := int64(1) << (32 - id.Z)
+	bufferWorld := buffer * area / 256
+
+	tileMinX := int64(id.X)*area - bufferWorld
+	tileMinY := int64(id.Y)*area - bufferWorld
+	tileMaxX := int64(id.X+1)*area + bufferWorld
+	tileMaxY := int64(id.Y+1)*area + bufferWorld
+
 	for _, f := range features {
-		check := geometry.QuickCheck(f.BBox, id.Z, buffer)
-		if check != -1 {
-			result = append(result, f)
+		// Check if feature bbox intersects tile bbox
+		if f.BBox[2] < tileMinX || f.BBox[0] > tileMaxX ||
+			f.BBox[3] < tileMinY || f.BBox[1] > tileMaxY {
+			continue // No intersection
 		}
+		result = append(result, f)
 	}
 
 	return result

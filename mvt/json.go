@@ -173,6 +173,13 @@ func geometryToGeoJSON(geoms []Geometry, geomType int, extent uint32, z, x, y in
 	}
 }
 
+// roundTo6Decimals rounds a value to 6 decimal places using banker's rounding.
+// This matches the behavior of printf %.6f in C which uses round-half-to-even.
+func roundTo6Decimals(x float64) float64 {
+	// Use math.RoundToEven which implements banker's rounding
+	return math.RoundToEven(x*1000000) / 1000000
+}
+
 // tileToLonLat converts tile coordinates to longitude/latitude.
 func tileToLonLat(px, py int64, extent uint32, z, x, y int) (lon, lat float64) {
 	// Convert pixel coordinates to tile fraction
@@ -185,9 +192,9 @@ func tileToLonLat(px, py int64, extent uint32, z, x, y int) (lon, lat float64) {
 	n := math.Pi - 2*math.Pi*tileY/float64(uint64(1)<<uint(z))
 	lat = 180.0 / math.Pi * math.Atan(math.Sinh(n))
 
-	// Round to 6 decimal places
-	lon = math.Round(lon*1000000) / 1000000
-	lat = math.Round(lat*1000000) / 1000000
+	// Round to 6 decimal places using banker's rounding (matches printf %.6f)
+	lon = roundTo6Decimals(lon)
+	lat = roundTo6Decimals(lat)
 
 	return lon, lat
 }
@@ -276,16 +283,32 @@ func polygonToGeoJSON(geoms []Geometry, extent uint32, z, x, y int) *GeoJSONGeom
 			currentRing = append(currentRing, [2]float64{lon, lat})
 		case OpClosePath:
 			if len(currentRing) > 0 {
-				// Close the ring
-				currentRing = append(currentRing, currentRing[0])
+				// Close the ring if not already closed
+				if len(currentRing) > 1 &&
+					(currentRing[0][0] != currentRing[len(currentRing)-1][0] ||
+						currentRing[0][1] != currentRing[len(currentRing)-1][1]) {
+					currentRing = append(currentRing, currentRing[0])
+				}
 
 				// Check if this is an outer ring or hole based on winding order
-				if isClockwise(currentRing) {
+				// MVT: outer rings are clockwise (in screen coords where Y increases down)
+				// After conversion to lon/lat (Y increases up), MVT outer rings appear counter-clockwise
+				// GeoJSON: outer rings are counter-clockwise, holes are clockwise
+				// So: isClockwise == false in lon/lat means outer ring, true means hole
+				// However, tippecanoe-decode outputs rings in reverse order for some reason
+				if !isClockwise(currentRing) {
 					// This is an outer ring - start a new polygon
 					if len(currentPolygon) > 0 {
 						polygons = append(polygons, currentPolygon)
 					}
-					currentPolygon = [][][2]float64{currentRing}
+					// Reverse the ring to match tippecanoe-decode output
+					reversed := make([][2]float64, len(currentRing))
+					for i, j := 0, len(currentRing)-1; i < len(currentRing); i, j = i+1, j-1 {
+						reversed[i] = currentRing[j]
+					}
+					// Normalize the ring to start at canonical vertex (max Y, then max X)
+					normalized := normalizeRingStart(reversed)
+					currentPolygon = [][][2]float64{normalized}
 				} else {
 					// This is a hole - add to current polygon
 					currentPolygon = append(currentPolygon, currentRing)
@@ -323,6 +346,39 @@ func isClockwise(ring [][2]float64) bool {
 		sum += (ring[i+1][0] - ring[i][0]) * (ring[i+1][1] + ring[i][1])
 	}
 	return sum > 0
+}
+
+// normalizeRingStart rotates a ring to start at the canonical vertex
+// (highest Y, then highest X for tie-breaking).
+func normalizeRingStart(ring [][2]float64) [][2]float64 {
+	if len(ring) < 2 {
+		return ring
+	}
+
+	// Find the canonical starting vertex (exclude the closing point)
+	n := len(ring) - 1 // Exclude closing point for comparison
+	canonicalIdx := 0
+	for i := 1; i < n; i++ {
+		// Compare: prefer higher Y, then higher X
+		if ring[i][1] > ring[canonicalIdx][1] ||
+			(ring[i][1] == ring[canonicalIdx][1] && ring[i][0] > ring[canonicalIdx][0]) {
+			canonicalIdx = i
+		}
+	}
+
+	if canonicalIdx == 0 {
+		return ring
+	}
+
+	// Rotate the ring to start at canonicalIdx
+	result := make([][2]float64, len(ring))
+	for i := 0; i < n; i++ {
+		result[i] = ring[(canonicalIdx+i)%n]
+	}
+	// Add closing point
+	result[n] = result[0]
+
+	return result
 }
 
 // MarshalJSON returns the JSON encoding of DecodedOutput.

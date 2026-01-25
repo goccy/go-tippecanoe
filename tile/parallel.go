@@ -50,9 +50,9 @@ func NewParallelBuilder(numWorkers int) *ParallelBuilder {
 
 // TileJob represents a job to build a single tile.
 type TileJob struct {
-	ID        TileID
-	Features  []*serial.Feature
-	LayerName string
+	ID         TileID
+	Features   []*serial.Feature
+	LayerNames []string
 }
 
 // BuildTilesParallel builds multiple tiles in parallel.
@@ -68,7 +68,7 @@ func (pb *ParallelBuilder) BuildTilesParallel(jobs []TileJob) <-chan TileResult 
 		go func() {
 			defer wg.Done()
 			for job := range jobChan {
-				data, err := pb.buildTilePooled(job.ID, job.Features, job.LayerName)
+				data, err := pb.buildTilePooledMultiLayer(job.ID, job.Features, job.LayerNames)
 				results <- TileResult{
 					ID:   job.ID,
 					Data: data,
@@ -95,10 +95,13 @@ func (pb *ParallelBuilder) BuildTilesParallel(jobs []TileJob) <-chan TileResult 
 	return results
 }
 
-// buildTilePooled builds a tile using pooled resources.
-func (pb *ParallelBuilder) buildTilePooled(id TileID, features []*serial.Feature, layerName string) ([]byte, error) {
-	layer := mvt.NewLayer(layerName)
-	layer.Extent = pb.Extent
+// buildTilePooledMultiLayer builds a tile with multiple layers using pooled resources.
+func (pb *ParallelBuilder) buildTilePooledMultiLayer(id TileID, features []*serial.Feature, layerNames []string) ([]byte, error) {
+	// Group features by layer
+	featuresByLayer := make(map[int64][]*serial.Feature)
+	for _, f := range features {
+		featuresByLayer[f.Layer] = append(featuresByLayer[f.Layer], f)
+	}
 
 	// Calculate tile bounds
 	area := int64(1) << (32 - id.Z)
@@ -108,20 +111,40 @@ func (pb *ParallelBuilder) buildTilePooled(id TileID, features []*serial.Feature
 	maxY := minY + area
 	bufferWorld := pb.Buffer * area / 256
 
-	for _, f := range features {
-		tileFeature := pb.featureToTile(f, id, minX, minY, maxX, maxY, bufferWorld)
-		if tileFeature == nil {
+	// Build layers in order
+	var layers []mvt.Layer
+	for i, layerName := range layerNames {
+		layerFeatures := featuresByLayer[int64(i)]
+		if len(layerFeatures) == 0 {
 			continue
 		}
 
-		mvtFeature := tileFeature.ToMVTFeature(layer)
-		if len(mvtFeature.Geometry) > 0 {
-			layer.Features = append(layer.Features, mvtFeature)
+		layer := mvt.NewLayer(layerName)
+		layer.Extent = pb.Extent
+
+		for _, f := range layerFeatures {
+			tileFeature := pb.featureToTile(f, id, minX, minY, maxX, maxY, bufferWorld)
+			if tileFeature == nil {
+				continue
+			}
+
+			mvtFeature := tileFeature.ToMVTFeature(layer)
+			if len(mvtFeature.Geometry) > 0 {
+				layer.Features = append(layer.Features, mvtFeature)
+			}
+		}
+
+		if len(layer.Features) > 0 {
+			layers = append(layers, *layer)
 		}
 	}
 
+	if len(layers) == 0 {
+		return nil, nil
+	}
+
 	tile := &mvt.Tile{
-		Layers: []mvt.Layer{*layer},
+		Layers: layers,
 	}
 
 	data, err := tile.Encode()
